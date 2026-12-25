@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.8.9 — 2026-12-25
+
+- Let the sweep see failed runs when GitHub refuses the overall check state (#30)
+
 ## v0.8.8 — 2026-11-17
 
 - Show the pull requests a todo card waits for on the board (#27)
