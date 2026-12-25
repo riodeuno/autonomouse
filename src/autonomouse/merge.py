@@ -205,6 +205,9 @@ def _not_green(checks: list[github.Check]) -> str | None:
     going = [c for c in checks if c.state == "pending"]
     if going:
         return "checks still going: " + "; ".join(f"{c.name} {c.url}" for c in going)
+    unread = [c for c in checks if c.status == "unread"]
+    if unread:
+        return "; ".join(f"{c.note} {c.url}" for c in unread)
     unstarted = [c for c in checks if c.state == "none"]
     if unstarted:
         return "GitHub never started: " + "; ".join(f"{c.name} {c.url}" for c in unstarted)

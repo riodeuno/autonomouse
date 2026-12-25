@@ -102,7 +102,7 @@ def test_read_actions_runs_parses_workflow_runs(monkeypatch):
         )
     ]
     assert fake.calls[0].args == [
-        "gh", "api", "repos/riodeuno/autonomouse/actions/runs?head_sha=abc123",
+        "gh", "api", "repos/riodeuno/autonomouse/actions/runs?head_sha=abc123&per_page=100",
     ]
 
 
@@ -119,7 +119,7 @@ def test_read_actions_runs_empty_workflow_runs_is_empty_list(monkeypatch):
 _REPO = "o/r"
 _SHA = "c0ffee" + "0" * 34
 _PAGE = f"https://github.com/{_REPO}/commit/{_SHA}"
-_RUNS_PATH = f"repos/{_REPO}/actions/runs?head_sha={_SHA}"
+_RUNS_PATH = f"repos/{_REPO}/actions/runs?head_sha={_SHA}&per_page=100"
 _STATUS_PATH = f"repos/{_REPO}/commits/{_SHA}/status?per_page=100"
 _CHECK_RUNS_PATH = f"repos/{_REPO}/commits/{_SHA}/check-runs?per_page=100"
 # What this machine's fine-grained token got from GitHub for a check-runs read on
@@ -136,10 +136,13 @@ _REFUSED = (
 _JOBS_PATH = f"repos/{_REPO}/actions/runs/1/jobs?per_page=100"
 
 
-def _run(name: str, conclusion: str | None) -> dict:
+def _run(name: str, conclusion: str | None, *, number: int = 1, event: str = "push") -> dict:
     return {
         "id": 1,
         "name": name,
+        "workflow_id": name,
+        "event": event,
+        "run_number": number,
         "status": "completed" if conclusion else "in_progress",
         "conclusion": conclusion,
         "html_url": f"https://github.com/{_REPO}/actions/runs/1",
@@ -504,6 +507,68 @@ def test_a_read_that_fails_other_than_by_refusal_raises(monkeypatch, stderr):
     with pytest.raises(github.GitHubError) as raised:
         github.read_checks(_REPO, head_sha=_SHA)
     assert stderr in str(raised.value)
+
+
+@pytest.mark.parametrize(
+    ("runs", "state"),
+    [
+        ([_run("CI", "failure")], "fail"),
+        ([_run("CI", None)], "pending"),
+        ([_run("CI", "success")], "pass"),
+        ([], "none"),
+    ],
+)
+def test_when_the_overall_state_is_refused_too_the_checks_read_still_count(
+    monkeypatch, runs, state
+):
+    """GitHub refuses the token the commit statuses, the check runs and the overall state,
+    as it did for one project on 2026-12-25. The read raised, so the sweep saw no failed run on
+    any pull request. Now the Actions runs decide, and one more check says that nothing is
+    known of the rest."""
+    fake = _FakeGhApi(runs=runs, refused=(_STATUS_PATH, _CHECK_RUNS_PATH), rollup=_REFUSED)
+    monkeypatch.setattr(github.subprocess, "run", fake)
+
+    checks = github.read_checks(_REPO, head_sha=_SHA)
+
+    assert sweep.runs_state(checks) == state
+    assert [c.source for c in checks] == ["actions"] * len(runs) + ["overall"]
+    unread = checks[-1]
+    assert (unread.status, unread.state, unread.url) == ("unread", "none", _PAGE)
+    assert "so only the GitHub Actions runs are known" in unread.note
+    assert "the token lacks the Commit statuses read permission" in unread.note
+
+
+def test_an_overall_state_read_that_fails_other_than_by_refusal_raises(monkeypatch):
+    fake = _FakeGhApi(
+        statuses=[], refused=(_CHECK_RUNS_PATH,), rollup=(1, "", "gh: Server Error (HTTP 502)")
+    )
+    monkeypatch.setattr(github.subprocess, "run", fake)
+
+    with pytest.raises(github.GitHubError, match="HTTP 502"):
+        github.read_checks(_REPO, head_sha=_SHA)
+
+
+@pytest.mark.parametrize(
+    ("newer", "state"),
+    [
+        (_run("CI", "success", number=2), "pass"),
+        (_run("CI", None, number=2), "pending"),
+        (_run("CI", "failure", number=2), "fail"),
+        (_run("CI", "skipped", number=2), "fail"),  # it tested nothing
+        (_run("CI", "success", number=2, event="pull_request"), "fail"),
+        (_run("Lint", "success", number=2), "fail"),
+    ],
+)
+@pytest.mark.parametrize("older", ["failure", "cancelled"])
+def test_a_run_a_newer_run_of_its_workflow_replaced_no_longer_counts(
+    monkeypatch, older, newer, state
+):
+    """A project can cancel a workflow's run when a newer one starts, and run it again on
+    the same commit: only the newest run of a workflow for one event says how it stands."""
+    fake = _FakeGhApi(runs=[newer, _run("CI", older)], statuses=[], check_runs=[])
+    monkeypatch.setattr(github.subprocess, "run", fake)
+
+    assert sweep.runs_state(github.read_checks(_REPO, head_sha=_SHA)) == state
 
 
 # ------------------------------------------------------------ read_unresolved_review --

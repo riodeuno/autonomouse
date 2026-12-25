@@ -22,7 +22,7 @@ from unittest.mock import patch
 
 import pytest
 
-from autonomouse import cli, merge
+from autonomouse import cli, github, merge
 from autonomouse import notify as telegram
 from autonomouse.board.commands import (
     card_cancel,
@@ -173,7 +173,7 @@ class _FakeGitHub:
                 steps = [{"number": 1}] if ran else []
                 return json.dumps({"jobs": [{"conclusion": "failure", "steps": steps}]})
             pr = next(pr for pr in self.prs.values() if pr.sha in path)
-            if path == f"repos/{REPO}/actions/runs?head_sha={pr.sha}":
+            if path == f"repos/{REPO}/actions/runs?head_sha={pr.sha}&per_page=100":
                 return json.dumps(
                     {
                         "workflow_runs": [
@@ -182,6 +182,9 @@ class _FakeGitHub:
                                 "status": "in_progress" if c is None else "completed",
                                 "conclusion": "failure" if c == NEVER_STARTED else c,
                                 "id": pr.number * 100 + i,
+                                "workflow_id": i,
+                                "event": "push",
+                                "run_number": 1,
                                 "html_url": f"{REPO_URL}/actions/runs/{i}",
                             }
                             for i, c in enumerate(pr.runs, 1)
@@ -472,6 +475,18 @@ def test_a_named_pr_that_is_red_or_conflicting_is_left_open_with_its_reason(
     assert pr.state == "OPEN"
     assert lines == [f"merge=widgets: left open {pr.url}: {reason} (wid-a1)"]
     assert _merge_rows(board, "wid-a1") == []
+
+
+def test_checks_nothing_is_known_of_keep_a_pr_from_merging():
+    """Every Actions run passed, and GitHub refuses the token every other check: one of
+    those may have failed, so the pull request is not green."""
+    passed = github.Check("CI", "completed", "success", "https://ci")
+    unread = github.Check(
+        "check runs", "unread", None, "https://page", source="overall", note="nothing is known"
+    )
+
+    assert merge._not_green([passed]) is None
+    assert merge._not_green([passed, unread]) == "nothing is known https://page"
 
 
 def test_an_unknown_mergeability_is_read_again_until_github_knows(board, monkeypatch):

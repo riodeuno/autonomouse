@@ -48,6 +48,9 @@ def _runs(*conclusions: str | None) -> str:
                 {
                     "id": i,
                     "name": "CI",
+                    "workflow_id": i,
+                    "event": "push",
+                    "run_number": 1,
                     "status": "completed" if c is not None else "in_progress",
                     "conclusion": c,
                     "html_url": f"{REPO_URL}/actions/runs/{i}",
@@ -140,7 +143,7 @@ def _list_args() -> tuple[str, ...]:
 
 
 def _checks_args(sha: str) -> tuple[str, ...]:
-    return ("api", f"repos/{REPO}/actions/runs?head_sha={sha}")
+    return ("api", f"repos/{REPO}/actions/runs?head_sha={sha}&per_page=100")
 
 
 def _checks(
@@ -419,6 +422,36 @@ def test_a_failed_check_the_token_cannot_read_is_a_finding_whose_line_says_so(
     assert says in line.note
     assert line.to_dict()["note"] == line.note
     assert line.plain().endswith(f"{line.url} {line.note}")
+
+
+def test_a_failed_run_is_a_finding_when_github_refuses_the_token_every_other_check(
+    board, monkeypatch
+):
+    """The pull request's run failed, and GitHub refuses the token the commit statuses, the
+    check runs and the overall state. The sweep raised, so every wake counted no finding
+    on the project."""
+    own = _pr(1, "card/wid-a1")
+    sha = own["headRefOid"]
+    answers = {_list_args(): json.dumps([own])}
+    answers[_view_args(1)] = _pr_view(1, [sha])
+    answers.update(_checks(sha, _runs("failure")))
+    refused = (1, "gh: Resource not accessible by personal access token (HTTP 403)")
+    answers[("api", f"repos/{REPO}/commits/{sha}/status?per_page=100")] = refused
+    answers[("api", f"repos/{REPO}/commits/{sha}/check-runs?per_page=100")] = refused
+    owner, name = REPO.split("/")
+    answers[
+        (
+            "api", "graphql", "-f", f"o={owner}", "-f", f"r={name}", "-f", f"sha={sha}",
+            "-f", f"query={github._ROLLUP_QUERY}",
+        )
+    ] = (1, "gh: Resource not accessible by personal access token")  # fmt: skip
+    answers[_graphql_args(1)] = _review()
+    monkeypatch.setattr(subprocess, "run", _FakeGhByArgs(answers))
+
+    (line,) = sweep.sweep(board, "widgets")
+
+    assert (line.runs, line.finding) == ("fail", True)
+    assert "so only the GitHub Actions runs are known" in line.note
 
 
 @pytest.mark.parametrize(("steps", "runs", "finding"), [(0, "none", False), (1, "fail", True)])
