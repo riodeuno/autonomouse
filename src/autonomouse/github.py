@@ -80,10 +80,13 @@ class Check:
     ``status`` a commit status that a CI posted, ``check run`` a check run that an app
     other than GitHub Actions made. ``source`` ``overall`` is the one check
     ``read_checks`` adds for the checks the token cannot read; its ``note`` says so in
-    plain words."""
+    plain words. Its ``status`` is ``unread`` when GitHub refuses the token the overall
+    state too, so nothing is known of those checks."""
 
     name: str
-    status: str  # queued | in_progress | completed; pending for a commit status still going
+    # queued | in_progress | completed; pending for a commit status still going; unread for
+    # the checks of which the token can read nothing
+    status: str
     conclusion: str | None  # success | failure | error | cancelled | ...; None until completed
     url: str
     source: str = "actions"
@@ -96,7 +99,10 @@ class Check:
     def state(self) -> str:
         """``pending``, ``pass``, ``fail`` or ``none``. A neutral or skipped check passes,
         as GitHub counts it. A GitHub Actions run whose jobs ran no step never started, so
-        it is ``none``, never ``fail``, whatever conclusion GitHub gave it (sys-v3)."""
+        it is ``none``, never ``fail``, whatever conclusion GitHub gave it (sys-v3). Checks
+        nothing is known of (``status`` ``unread``) are ``none`` too."""
+        if self.status == "unread":
+            return "none"
         if self.status != "completed":
             return "pending"
         if self.unstarted_jobs:
@@ -117,7 +123,8 @@ class Check:
 
 def read_actions_runs(repo: str, *, head_sha: str) -> list[Check]:
     """The GitHub Actions workflow runs for ``head_sha`` in ``repo``
-    (``<owner>/<name>``), from ``gh api repos/<repo>/actions/runs?head_sha=<sha>``.
+    (``<owner>/<name>``), from ``gh api repos/<repo>/actions/runs?head_sha=<sha>``,
+    but a run that a newer one replaced (``_superseded``).
     The query string must be part of the URL, not a `-f`/`-F` flag: those switch
     `gh api` to a `POST` request, which 404s on this read-only endpoint. An empty list
     means no workflow has run for this commit yet, or the repository has none — not
@@ -128,10 +135,13 @@ def read_actions_runs(repo: str, *, head_sha: str) -> list[Check]:
     runner took it, as when the account's Actions minutes ran out and every job failed
     in two seconds with no step (sys-v3) — so the run is not run (``Check.state`` ``none``)
     and its ``note`` says so."""
-    out = _run_gh(["api", f"repos/{repo}/actions/runs?head_sha={head_sha}"])
-    data = _parse(out, f"gh api actions/runs for {repo}@{head_sha}")
+    # GitHub lists 30 runs unless told otherwise, and one commit can have more.
+    out = _run_gh(["api", f"repos/{repo}/actions/runs?head_sha={head_sha}&per_page=100"])
+    runs = _parse(out, f"gh api actions/runs for {repo}@{head_sha}").get("workflow_runs", [])
     checks = []
-    for r in data.get("workflow_runs", []):
+    for r in runs:
+        if _superseded(r, runs):
+            continue
         check = Check(
             name=r["name"], status=r["status"], conclusion=r.get("conclusion"), url=r["html_url"]
         )
@@ -144,6 +154,22 @@ def read_actions_runs(repo: str, *, head_sha: str) -> list[Check]:
                 )
         checks.append(check)
     return checks
+
+
+def _superseded(run: dict[str, Any], runs: list[dict[str, Any]]) -> bool:
+    """Whether ``run`` completed without passing and a newer run in ``runs`` of the same
+    workflow, for the same event, took its place: a workflow that cancels its earlier run,
+    or one that runs again and passes. A newer run that was skipped tested nothing, so it
+    takes no run's place."""
+    if run["status"] != "completed" or run.get("conclusion") in _PASSING:
+        return False
+    return any(
+        other["workflow_id"] == run["workflow_id"]
+        and other["event"] == run["event"]
+        and other["run_number"] > run["run_number"]
+        and other.get("conclusion") != "skipped"
+        for other in runs
+    )
 
 
 def _unstarted_jobs(repo: str, run_id: int) -> list[str]:
@@ -215,16 +241,18 @@ def read_checks(repo: str, *, head_sha: str) -> list[Check]:
     fine-grained token on a repository it is granted, since GitHub gives a fine-grained
     token no Checks permission (sys-s85), and the commit statuses, for a token without
     Commit statuses read. When it refuses either, the overall state GitHub keeps for
-    every check on the commit (GraphQL ``statusCheckRollup``, which such a token can
-    read) stands in for what was not read: when that state is worse than every check
+    every check on the commit (GraphQL ``statusCheckRollup``) stands in for what was not
+    read: when that state is worse than every check
     read — ``FAILURE`` or ``ERROR`` while none failed, ``PENDING`` or ``EXPECTED`` while
     none failed or is still going, ``SUCCESS`` while none was read — one more check,
     source ``overall``, carries it, and its ``note`` names the checks the token cannot
     read and why. GitHub's overall state counts the jobs of an Actions run it never
     started as failed, so when the commit has such a run, the state stands on GitHub's
     counts of the commit's checks by state instead, without those jobs
-    (``_state_without_unstarted``). Raises ``GitHubError`` when a read fails any other
-    way."""
+    (``_state_without_unstarted``). When GitHub refuses the token that overall state too,
+    the ``overall`` check is there whatever the checks read show, with status ``unread``:
+    the checks read still count, and its ``note`` says that nothing is known of the rest.
+    Raises ``GitHubError`` when a read fails any other way."""
     page = f"https://github.com/{repo}/commit/{head_sha}"
     checks = read_actions_runs(repo, head_sha=head_sha)
     refused = []
@@ -280,19 +308,37 @@ def _unread_check(
     repo: str, head_sha: str, checks: list[Check], refused: list[str], page: str
 ) -> Check | None:
     """The ``overall`` check (``read_checks``): GitHub's overall state of the commit's
-    checks when it is worse than every check in ``checks``, else ``None``."""
+    checks when it is worse than every check in ``checks``, else ``None``; a check with
+    status ``unread`` when GitHub refuses the token that state."""
     owner, name = repo.split("/", 1)
+    unread = " and ".join(refused)
+    why = "; ".join(_REFUSED_WHY[kind] for kind in refused)
     # `-f`, not `-F`: `-F` would turn an all-digit owner, name or SHA into a number.
-    out = _run_gh(
-        [
-            "api", "graphql",
-            "-f", f"o={owner}",
-            "-f", f"r={name}",
-            "-f", f"sha={head_sha}",
-            "-f", f"query={_ROLLUP_QUERY}",
-        ]
-    )
-    data = _parse(out, f"gh api graphql statusCheckRollup for {repo}@{head_sha}")
+    args = [
+        "api", "graphql",
+        "-f", f"o={owner}",
+        "-f", f"r={name}",
+        "-f", f"sha={head_sha}",
+        "-f", f"query={_ROLLUP_QUERY}",
+    ]
+    result = _gh(args)
+    if result.returncode != 0:
+        if "Resource not accessible by" not in result.stderr:
+            raise GitHubError(f"gh {' '.join(args)} failed: {result.stderr.strip()}")
+        return Check(
+            name=f"{unread} this token cannot read",
+            status="unread",
+            conclusion=None,
+            url=page,
+            source="overall",
+            note=(
+                f"GitHub refuses this token the {unread} ({why}) and its overall state of "
+                "this commit's checks, so only the GitHub Actions runs"
+                f"{'' if 'commit statuses' in refused else ' and commit statuses'} are "
+                "known; the rest show on the commit's page"
+            ),
+        )
+    data = _parse(result.stdout, f"gh api graphql statusCheckRollup for {repo}@{head_sha}")
     commit = ((data.get("data") or {}).get("repository") or {}).get("object") or {}
     rollup_data = commit.get("statusCheckRollup") or {}
     rollup = rollup_data.get("state")
@@ -310,8 +356,6 @@ def _unread_check(
         overall += f" ({state} without the jobs of the GitHub Actions runs it never started)"
     if _RANK[state] <= max((_RANK[c.state] for c in checks), default=-1):
         return None
-    unread = " and ".join(refused)
-    why = "; ".join(_REFUSED_WHY[kind] for kind in refused)
     read, so, where = _UNREAD_NOTES[state]
     note = f"{overall}, and {read}, so {so.format(unread)} ({why}); {where} on the commit's page"
     return Check(

@@ -25,9 +25,11 @@ reads:
   (`github.read_checks`, which reads GitHub's overall state of the commit's checks for
   the ones the token cannot read): `fail` when any check failed, else `pending` when any
   is still going, else `pass`, or `none` when no check exists for that commit or every
-  one is a GitHub Actions run GitHub never started (its jobs ran no step, `sys-v3`); its
-  `note` says plainly which checks the token cannot read when those decide that state,
-  and which Actions runs GitHub never started, and is empty otherwise;
+  one is a GitHub Actions run GitHub never started (its jobs ran no step, `sys-v3`). When
+  GitHub refuses the token that overall state too, the checks it can read decide. The
+  `note` says plainly which checks the token cannot read when those decide that state or
+  nothing is known of them, and which Actions runs GitHub never started, and is empty
+  otherwise;
 - the count of review comments still unanswered (`github.read_unresolved_review` with the
   PR's commits from `github.read_pr`: the rule workers answer by, a reply by the PR's
   author naming the commit that addresses a comment, `docs/worker.md`).
@@ -43,7 +45,8 @@ acts on the findings (`docs/orchestrator/conflict-check.md`).
 `autonomouse run` treats a project with a finding as having work: `pick`
 (`autonomouse.controller`) asks `sweep` for a project with no resumable or ready card, and
 a finding picks the project with no cards and hands its findings to Jev's `go` question
-(sys-s22), so a wake starts and its orchestrator works the findings.
+(sys-s22), so a wake starts and its orchestrator works the findings. A finding whose card
+waits in a stack other than `done` or `cancelled` picks nothing: no wake can work it.
 """
 
 from __future__ import annotations
@@ -86,7 +89,7 @@ class Line:
     unanswered: int
     other_project: bool = False  # the PR is another project's, whose own sweep has it
     # which checks the token cannot read, when GitHub's overall state for them decides
-    # `runs`, and which Actions runs GitHub never started
+    # `runs` or cannot be read either, and which Actions runs GitHub never started
     note: str = ""
     # the files that conflict when the PR's branch merges into the default branch
     conflicts: list[str] = field(default_factory=list)
@@ -208,7 +211,8 @@ def conflicts_with(repo_path: str, *, default_branch: str, head_branch: str) -> 
 
 def runs_state(checks: list[github.Check]) -> str:
     """`fail`, `pending`, `pass` or `none` for every check on one commit. A GitHub Actions
-    run GitHub never started (`github.Check.state` `none`) counts as no check at all."""
+    run GitHub never started, and the checks the token can read nothing of
+    (`github.Check.state` `none`), count as no check at all."""
     states = {c.state for c in checks} - {"none"}
     if "fail" in states:
         return "fail"

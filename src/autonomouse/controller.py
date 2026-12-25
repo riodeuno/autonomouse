@@ -61,8 +61,9 @@ In order:
    exit 3 or 0 here writes no run record. A project with no resumable or ready card
    is asked for its open pull requests (`sweep`, bound by the CLI to
    `autonomouse.sweep.sweep`, `sys-s8`): a finding — a PR autonomouse opened that
-   conflicts, whose runs failed or whose review comment is unanswered — counts as work,
-   and the project is picked with no cards and its findings, so the orchestrator works the
+   conflicts, whose runs failed or whose review comment is unanswered — counts as work
+   unless its card is in a stack other than done or cancelled (`_findings`), and the
+   project is picked with no cards and its findings, so the orchestrator works the
    findings (`docs/orchestrator/conflict-check.md`). A sweep that fails is printed as
    `sweep=<slug>: failed …` and counts as no finding. A done project is never swept.
    Every prompt ends with the Situation block (`autonomouse.situation`):
@@ -619,10 +620,11 @@ def pick(
     picked; with `only`, no other project is.
 
     A project with neither is asked `sweep(root, slug)` when one is given
-    (`autonomouse.sweep.sweep`, `sys-s8`): a line that is a finding — an open pull request
-    autonomouse opened needs work — picks the project with no cards, and the pick's
-    `findings` hold every such line for Jev's `go` (`sys-s22`). A sweep that raises is
-    printed (`sweep=<slug>: failed …`) and counts as no finding."""
+    (`autonomouse.sweep.sweep`, `sys-s8`): a line that is a finding a wake can work
+    (`_findings`) — an open pull request autonomouse opened needs work — picks the project
+    with no cards, and the pick's `findings` hold every such line for Jev's `go`
+    (`sys-s22`). A sweep that raises is printed (`sweep=<slug>: failed …`) and counts as no
+    finding."""
     cards = card_list(root)
     stopped = stopped_claims(root, projects_dir=projects_dir, now=now)
     projects = [
@@ -649,7 +651,7 @@ def pick(
             in TAKEOVER_ALLOWED
         ]
         ready = situation.ready(cards, project.slug)
-        findings = [] if resume or ready else _findings(sweep, root, project.slug, out=out)
+        findings = [] if resume or ready else _findings(sweep, root, project.slug, own, out=out)
         if resume or ready or findings:
             return Pick(
                 project=project,
@@ -666,11 +668,16 @@ def _findings(
     sweep: Callable[[Path, str], list[SweepLine]] | None,
     root: Path,
     slug: str,
+    own: list[Card],
     *,
     out: Callable[[str], None],
 ) -> list[SweepLine]:
-    """The lines of `sweep` on `slug`'s open pull requests that are findings; none with no
-    sweep. A raise is printed and counts as no finding: the sweep never stops a wake."""
+    """The lines of `sweep` on `slug`'s open pull requests that are findings a wake can work:
+    the pull request's card is done or cancelled, or no card names it. None with no sweep. A
+    finding on a card in any other stack waits for that card's next worker
+    (`docs/orchestrator/conflict-check.md`), so alone it starts no session: it is printed as
+    left. `own` is `slug`'s cards. A raise is printed and counts as no finding: the sweep
+    never stops a wake."""
     if sweep is None:
         return []
     try:
@@ -678,7 +685,13 @@ def _findings(
     except Exception as e:  # noqa: BLE001 — a gh failure must never stop the wake
         out(f"sweep={slug}: failed, no finding counted: {e}")
         return []
+    waiting = {c.id: c.stack for c in own if c.stack not in (Stack.DONE, Stack.CANCELLED)}
+    left = [line for line in found if line.card_id in waiting]
+    found = [line for line in found if line.card_id not in waiting]
     out(f"sweep={slug}: {'finding' if found else 'no finding'}")
+    if left:
+        cards = ", ".join(f"{x.card_id} ({waiting[x.card_id].value}) {x.url}" for x in left)
+        out(f"sweep={slug}: left for the card's next worker: {cards}")
     return found
 
 

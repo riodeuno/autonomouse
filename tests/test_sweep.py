@@ -48,6 +48,9 @@ def _runs(*conclusions: str | None) -> str:
                 {
                     "id": i,
                     "name": "CI",
+                    "workflow_id": i,
+                    "event": "push",
+                    "run_number": 1,
                     "status": "completed" if c is not None else "in_progress",
                     "conclusion": c,
                     "html_url": f"{REPO_URL}/actions/runs/{i}",
@@ -140,7 +143,7 @@ def _list_args() -> tuple[str, ...]:
 
 
 def _checks_args(sha: str) -> tuple[str, ...]:
-    return ("api", f"repos/{REPO}/actions/runs?head_sha={sha}")
+    return ("api", f"repos/{REPO}/actions/runs?head_sha={sha}&per_page=100")
 
 
 def _checks(
@@ -421,6 +424,36 @@ def test_a_failed_check_the_token_cannot_read_is_a_finding_whose_line_says_so(
     assert line.plain().endswith(f"{line.url} {line.note}")
 
 
+def test_a_failed_run_is_a_finding_when_github_refuses_the_token_every_other_check(
+    board, monkeypatch
+):
+    """The pull request's run failed, and GitHub refuses the token the commit statuses, the
+    check runs and the overall state. The sweep raised, so every wake counted no finding
+    on the project."""
+    own = _pr(1, "card/wid-a1")
+    sha = own["headRefOid"]
+    answers = {_list_args(): json.dumps([own])}
+    answers[_view_args(1)] = _pr_view(1, [sha])
+    answers.update(_checks(sha, _runs("failure")))
+    refused = (1, "gh: Resource not accessible by personal access token (HTTP 403)")
+    answers[("api", f"repos/{REPO}/commits/{sha}/status?per_page=100")] = refused
+    answers[("api", f"repos/{REPO}/commits/{sha}/check-runs?per_page=100")] = refused
+    owner, name = REPO.split("/")
+    answers[
+        (
+            "api", "graphql", "-f", f"o={owner}", "-f", f"r={name}", "-f", f"sha={sha}",
+            "-f", f"query={github._ROLLUP_QUERY}",
+        )
+    ] = (1, "gh: Resource not accessible by personal access token")  # fmt: skip
+    answers[_graphql_args(1)] = _review()
+    monkeypatch.setattr(subprocess, "run", _FakeGhByArgs(answers))
+
+    (line,) = sweep.sweep(board, "widgets")
+
+    assert (line.runs, line.finding) == ("fail", True)
+    assert "so only the GitHub Actions runs are known" in line.note
+
+
 @pytest.mark.parametrize(("steps", "runs", "finding"), [(0, "none", False), (1, "fail", True)])
 def test_a_pr_whose_only_run_github_never_started_is_no_finding(
     board, monkeypatch, steps, runs, finding
@@ -663,6 +696,44 @@ def test_pick_returns_none_and_prints_when_the_sweep_raises(board):
 
     assert controller.pick(board, 2, sweep=broken, out=lines.append) is None
     assert lines == ["sweep=widgets: failed, no finding counted: gh pr list failed: not logged in"]
+
+
+def _card_in(board: Path, card_id: str, stack: Stack) -> None:
+    card_new(board, card_id=card_id, project="widgets", title="t", goal="g", test="t")
+    path = board / "projects" / "widgets" / "cards" / f"{card_id}.json"
+    card = load_card(path)
+    card.stack = stack
+    save_card(path, card)
+
+
+def test_a_finding_on_a_card_set_aside_starts_no_wake(board):
+    """The owner has to decide before wid-a3 goes on, so its red pull request stays red. A
+    wake for it alone could change nothing, and one would start at every interval."""
+    _card_in(board, "wid-a3", Stack.BACKLOG)
+    lines = []
+
+    chosen = controller.pick(
+        board, 2, sweep=lambda root, slug: [_line(3, runs="fail")], out=lines.append
+    )
+
+    assert chosen is None
+    assert lines == [
+        "sweep=widgets: no finding",
+        f"sweep=widgets: left for the card's next worker: wid-a3 (backlog) {REPO_URL}/pull/3",
+    ]
+
+
+def test_a_finding_on_a_cancelled_card_or_beside_one_set_aside_starts_a_wake(board):
+    """A cancelled card's open pull request is the wake's to close."""
+    _card_in(board, "wid-a3", Stack.BACKLOG)
+    _card_in(board, "wid-a4", Stack.CANCELLED)
+    aside, cancelled = _line(3, runs="fail"), _line(4, runs="fail")
+
+    chosen = controller.pick(
+        board, 2, sweep=lambda root, slug: [aside, cancelled], out=lambda line: None
+    )
+
+    assert chosen is not None and chosen.findings == [cancelled]
 
 
 def test_pick_without_a_sweep_asks_nothing(board):

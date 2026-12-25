@@ -122,6 +122,9 @@ class FakeGh:
 FAILED_RUN = {
     "id": 1,
     "name": "CI",
+    "workflow_id": 1,
+    "event": "push",
+    "run_number": 1,
     "status": "completed",
     "conclusion": "failure",
     "html_url": "https://github.com/o/r/actions/runs/1",
