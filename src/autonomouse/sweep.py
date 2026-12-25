@@ -45,7 +45,8 @@ acts on the findings (`docs/orchestrator/conflict-check.md`).
 `autonomouse run` treats a project with a finding as having work: `pick`
 (`autonomouse.controller`) asks `sweep` for a project with no resumable or ready card, and
 a finding picks the project with no cards and hands its findings to Jev's `go` question
-(sys-s22), so a wake starts and its orchestrator works the findings.
+(sys-s22), so a wake starts and its orchestrator works the findings. A finding whose card
+waits in a stack other than `done` or `cancelled` picks nothing: no wake can work it.
 """
 
 from __future__ import annotations

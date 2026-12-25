@@ -27,7 +27,8 @@ its PR has not merged. By the finding's card:
   its cancel, `gh pr close <pr> --comment "<the cancel reason>"` without `--delete-branch`
   (`docs/orchestrator/splitting-and-replanning.md`, "Cancel"). For every other stack, its
   next worker brings the PR up to date, and the check
-  after its `card finish` reopens it when the finding remains.
+  after its `card finish` reopens it when the finding remains. Such a finding alone starts
+  no wake.
 - **No card** (a wake's final PR): at most two cards fix it ("Cards that share a file:
   reshape first, the shared branch last", below).
 

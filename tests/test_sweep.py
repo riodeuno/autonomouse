@@ -698,6 +698,44 @@ def test_pick_returns_none_and_prints_when_the_sweep_raises(board):
     assert lines == ["sweep=widgets: failed, no finding counted: gh pr list failed: not logged in"]
 
 
+def _card_in(board: Path, card_id: str, stack: Stack) -> None:
+    card_new(board, card_id=card_id, project="widgets", title="t", goal="g", test="t")
+    path = board / "projects" / "widgets" / "cards" / f"{card_id}.json"
+    card = load_card(path)
+    card.stack = stack
+    save_card(path, card)
+
+
+def test_a_finding_on_a_card_set_aside_starts_no_wake(board):
+    """The owner has to decide before wid-a3 goes on, so its red pull request stays red. A
+    wake for it alone could change nothing, and one would start at every interval."""
+    _card_in(board, "wid-a3", Stack.BACKLOG)
+    lines = []
+
+    chosen = controller.pick(
+        board, 2, sweep=lambda root, slug: [_line(3, runs="fail")], out=lines.append
+    )
+
+    assert chosen is None
+    assert lines == [
+        "sweep=widgets: no finding",
+        f"sweep=widgets: left for the card's next worker: wid-a3 (backlog) {REPO_URL}/pull/3",
+    ]
+
+
+def test_a_finding_on_a_cancelled_card_or_beside_one_set_aside_starts_a_wake(board):
+    """A cancelled card's open pull request is the wake's to close."""
+    _card_in(board, "wid-a3", Stack.BACKLOG)
+    _card_in(board, "wid-a4", Stack.CANCELLED)
+    aside, cancelled = _line(3, runs="fail"), _line(4, runs="fail")
+
+    chosen = controller.pick(
+        board, 2, sweep=lambda root, slug: [aside, cancelled], out=lambda line: None
+    )
+
+    assert chosen is not None and chosen.findings == [cancelled]
+
+
 def test_pick_without_a_sweep_asks_nothing(board):
     assert controller.pick(board, 2) is None
 
